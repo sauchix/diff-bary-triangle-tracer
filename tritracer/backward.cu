@@ -128,9 +128,11 @@ __device__ __inline__ void computeWindowFuncBaryBwd(
   // dCx/d(min_bary) = sigma * min_bary^(sigma-1)
   // But dL_dCx is already computed by caller as (opacity * dL_dalpha)
   // We need dL_d(min_bary)
+  float normalized_bary = fminf(1.0f, 3.0f * min_bary);
   float dL_dmin_bary = 0.0f;
-  if (min_bary > 1e-8f) {
-    dL_dmin_bary = dL_dCx * sigma * __powf(min_bary, sigma - 1.0f);
+  if (min_bary > 1e-8f && normalized_bary < 1.0f) {
+    // Chain rule: dCx/d(min_bary) = sigma * normalized_bary^(sigma-1) * 3.0
+    dL_dmin_bary = dL_dCx * sigma * __powf(normalized_bary, sigma - 1.0f) * 3.0f;
   }
 
   // --- Gradient through min(u, v, w) ---
@@ -355,8 +357,9 @@ __device__ __inline__ void traceChunkBwd(
 
       // NEW: sigma gradient using min_bary instead of phi_final
       const float dL_dCx = opacity * dL_dalpha;
-      if (min_bary > 1e-8f) {
-        float dL_dsigma_value = dL_dCx * Cx * __logf(min_bary);
+      float normalized_bary = fminf(1.0f, 3.0f * min_bary);
+      if (normalized_bary > 1e-8f) {
+        float dL_dsigma_value = dL_dCx * Cx * __logf(normalized_bary);
         atomicAdd(&dL_dsigma[prim_idx], dL_dsigma_value);
       }
 
