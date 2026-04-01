@@ -81,14 +81,15 @@ static __device__ __inline__ void computeWindowFuncBary(
     return;
   }
 
-  float inv_twice_area = 1.0f / twice_area;
 
   // Barycentric coordinates via sub-triangle areas
   // u = Area(P,B,C) / Area(A,B,C)  — opposite vertex A
   // v = Area(A,P,C) / Area(A,B,C)  — opposite vertex B
   // w = Area(A,B,P) / Area(A,B,C)  — opposite vertex C
-  float u = length(cross(B - hit_p, C - hit_p)) * inv_twice_area;
-  float v = length(cross(C - hit_p, A - hit_p)) * inv_twice_area;
+  float3 n = edge_cross;
+  float denom = dot(n, n); // = twice_area²
+  float u = dot(cross(B - hit_p, C - hit_p), n) / denom;
+  float v = dot(cross(C - hit_p, A - hit_p), n) / denom;
   float w = 1.0f - u - v;
 
   bary_coords[0] = u;
