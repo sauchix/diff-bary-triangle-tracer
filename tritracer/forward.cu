@@ -116,11 +116,12 @@ __device__ __inline__ void traceChunk(
       int prim_offset = cumsum_for_triangle;
 
       float3 hit_p = ray_org + hit_t * ray_dir;
-      float Cx = 1.f; // response
+      float Cx = 1.f;
       float3 face_normal = {0};
-      float phi_final = 0.f; // phi/dist
-      float phi_x = 0.f;     // max phi
-      computeWindowFunc(prim_idx, prim_offset, vertices, hit_p, sigmas, Cx, face_normal, phi_final, phi_x, nullptr);
+      float min_bary = 0.f;
+      float bary_coords[3] = {0.f};
+      computeWindowFuncBary(prim_idx, prim_offset, vertices, hit_p, sigmas,
+                            Cx, face_normal, min_bary, bary_coords);
 
       // Eq. (2) from 3D Gaussian splatting paper.
       // Obtain alpha by multiplying with Gaussian opacity

@@ -54,6 +54,53 @@ computeColorFromSH(const int idx, const int deg, const int max_coeffs, float3 di
   return make_float3(max(result.x, 0.f), max(result.y, 0.f), max(result.z, 0.f));
 }
 
+static __device__ __inline__ void computeWindowFuncBary(
+    const int prim_idx,
+    const int prim_vert_offset,
+    const float3 *vertices,
+    const float3 hit_p,
+    const float *sigmas,
+    float &Cx,
+    float3 &face_normal,
+    float &min_bary,        // replaces phi_final
+    float bary_coords[3]) { // replaces distances[3]
+
+  float3 A = vertices[prim_vert_offset];
+  float3 B = vertices[prim_vert_offset + 1];
+  float3 C = vertices[prim_vert_offset + 2];
+
+  // Face normal (still needed for normal output)
+  float3 edge_cross = cross(B - A, C - A);
+  face_normal = normalize(edge_cross);
+  float twice_area = length(edge_cross);
+
+  if (twice_area < 1e-12f) {
+    Cx = 0.0f;
+    min_bary = 0.0f;
+    bary_coords[0] = bary_coords[1] = bary_coords[2] = 0.0f;
+    return;
+  }
+
+  float inv_twice_area = 1.0f / twice_area;
+
+  // Barycentric coordinates via sub-triangle areas
+  // u = Area(P,B,C) / Area(A,B,C)  — opposite vertex A
+  // v = Area(A,P,C) / Area(A,B,C)  — opposite vertex B
+  // w = Area(A,B,P) / Area(A,B,C)  — opposite vertex C
+  float u = length(cross(B - hit_p, C - hit_p)) * inv_twice_area;
+  float v = length(cross(C - hit_p, A - hit_p)) * inv_twice_area;
+  float w = 1.0f - u - v;
+
+  bary_coords[0] = u;
+  bary_coords[1] = v;
+  bary_coords[2] = w;
+
+  min_bary = fminf(u, fminf(v, w));
+  min_bary = fmaxf(0.0f, min_bary); // clamp negatives
+
+  Cx = __powf(min_bary, sigmas[prim_idx]);
+}
+
 static __device__ __inline__ void computeWindowFunc(
     const int prim_idx,
     const int prim_vert_offset,

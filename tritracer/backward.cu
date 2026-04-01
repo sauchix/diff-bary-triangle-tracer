@@ -101,91 +101,138 @@ __device__ __inline__ void computeColorFromSHBwd(
   }
 }
 
-__device__ __inline__ void computeWindowFuncBwd(
+__device__ __inline__ void computeWindowFuncBaryBwd(
     const float3 ray_org,
     const float3 ray_dir,
     const int prim_idx,
     const int prim_vert_offset,
     const float3 *vertices,
     const float3 hit_p,
-    const float dL_dphi_x,
-    const float phi_x,
-    const float *distances,    // Distance of each edge to hit p
-    const float3 dL_dnormal3D, // Face normal
+    const float dL_dCx,       // incoming gradient w.r.t. Cx
+    const float Cx,
+    const float min_bary,
+    const float bary_coords[3],
+    const float *sigmas,
+    const float3 dL_dnormal3D,
     float *dL_dsigma,
     float3 *dL_dtriangle,
     const int pix_id) {
 
-  const float3 *vert = vertices + prim_vert_offset;
+  const float3 A = vertices[prim_vert_offset];
+  const float3 B = vertices[prim_vert_offset + 1];
+  const float3 C = vertices[prim_vert_offset + 2];
 
-#pragma unroll
-  // dL_dphi_x gradient w.r.t vertex
-  for (int k = 0; k < 3; k++) {
-    // gradient only flows to max value edge
-    if (fabsf(distances[k] - phi_x) > 1e-6f) {
-      continue;
-    }
+  float sigma = sigmas[prim_idx];
 
-    float3 p1 = vert[k];
-    float3 p2 = vert[(k + 1) % 3];
-    float3 p3 = vert[(k + 2) % 3];
-
-    float3 n = cross(p1 - p3, p2 - p3);
-
-    float3 ne = cross(n, p1 - p2);
-    float3 Ne = normalize(ne);
-
-    float dNe_dne[9];
-    dnormvdv(Ne, ne, dNe_dne);
-
-    float3 dL_dNe = dL_dphi_x * (hit_p - p1);
-    float3 dL_dne = vecmat3x3(dL_dNe, dNe_dne);
-
-    float dne_dp2[9];
-    float dne_dp3[9];
-    float dne_dp1[9];
-    dnorm_dp1(p1, p2, p3, dne_dp1);
-    dnorm_dp2(p1, p2, p3, dne_dp2);
-    dnorm_dp3(p1, p2, p3, dne_dp3);
-
-    float3 dL_dp1 = vecmat3x3(dL_dne, dne_dp1) - dL_dphi_x * Ne;
-    float3 dL_dp2 = vecmat3x3(dL_dne, dne_dp2);
-    float3 dL_dp3 = vecmat3x3(dL_dne, dne_dp3);
-
-    addCoeffGrd(dL_dtriangle, prim_vert_offset + k, dL_dp1);
-    addCoeffGrd(dL_dtriangle, prim_vert_offset + (k + 1) % 3, dL_dp2);
-    addCoeffGrd(dL_dtriangle, prim_vert_offset + (k + 2) % 3, dL_dp3);
+  // --- Gradient through Cx = min_bary^sigma ---
+  // dCx/d(min_bary) = sigma * min_bary^(sigma-1)
+  // But dL_dCx is already computed by caller as (opacity * dL_dalpha)
+  // We need dL_d(min_bary)
+  float dL_dmin_bary = 0.0f;
+  if (min_bary > 1e-8f) {
+    dL_dmin_bary = dL_dCx * sigma * __powf(min_bary, sigma - 1.0f);
   }
 
-  // Normal gradient w.r.t vertices
-  {
-    float3 p1 = vert[0];
-    float3 p2 = vert[1];
-    float3 p3 = vert[2];
+  // --- Gradient through min(u, v, w) ---
+  // Only flows to the coordinate that was the minimum
+  int min_idx = 0;
+  if (bary_coords[1] < bary_coords[min_idx]) min_idx = 1;
+  if (bary_coords[2] < bary_coords[min_idx]) min_idx = 2;
 
-    float3 n = cross(p1 - p3, p2 - p3);
+  // dL_d(bary_coords[min_idx]) = dL_dmin_bary
+  // Other two get zero gradient from this path
+
+  // --- Gradient through barycentric = sub_area / total_area ---
+  // u_j = |cross(e_j1, e_j2)| / |cross(B-A, C-A)|
+  // where e_j1, e_j2 are edges of the sub-triangle opposite vertex j
+
+  float3 edge_cross = cross(B - A, C - A);
+  float twice_area = length(edge_cross);
+  if (twice_area < 1e-12f) return;
+  float inv_twice_area = 1.0f / twice_area;
+
+  // Sub-triangle crosses for each barycentric
+  float3 sub_cross[3];
+  sub_cross[0] = cross(B - hit_p, C - hit_p); // for u (opposite A)
+  sub_cross[1] = cross(C - hit_p, A - hit_p); // for v (opposite B)
+  sub_cross[2] = cross(A - hit_p, B - hit_p); // for w (opposite C)
+
+  float sub_len = length(sub_cross[min_idx]);
+  if (sub_len < 1e-12f) return;
+
+  // d(bary_j)/d(vertex) has two parts:
+  // (1) d(sub_area)/d(vertex) * (1/total_area)
+  // (2) -bary_j * d(total_area)/d(vertex) * (1/total_area)
+
+  // d|cross(a,b)|/da = cross(a,b)/|cross(a,b)| × (I × b)^T
+  // Simplified: d|cross(a,b)|/da = normalize(cross(a,b)) cross db_skew
+  // Actually let's use: d|n|/dn = n/|n|, then chain rule
+
+  float3 sub_norm = sub_cross[min_idx] / sub_len;   // normalized sub cross
+  float3 total_norm = edge_cross / twice_area;        // normalized total cross
+
+  float dL_dsub_len = dL_dmin_bary * inv_twice_area;
+  float dL_dtotal_len = -dL_dmin_bary * bary_coords[min_idx] * inv_twice_area;
+
+  // d|cross(a,b)|/d(a) = (normalize(cross(a,b))) dot (dcross/da)
+  // dcross(a,b)/da_x = [0, b_z, -b_y] etc. — this is skew(b)^T applied
+
+  // Gradient w.r.t sub-triangle vertices
+  float3 dL_dA = {0}, dL_dB = {0}, dL_dC = {0};
+
+  // Sub-triangle gradient (depends on which barycentric was min)
+  if (min_idx == 0) {
+    // sub_cross = cross(B - P, C - P)
+    // d(sub_cross)/dB = skew(-(C-P)) = skew(P-C)
+    // d(sub_cross)/dC = skew(B-P)
+    float3 dL_dsub_cross = dL_dsub_len * sub_norm;
+    dL_dB += cross(dL_dsub_cross, C - hit_p);  // from d(cross)/dB
+    dL_dC += cross(B - hit_p, dL_dsub_cross);  // from d(cross)/dC
+  } else if (min_idx == 1) {
+    // sub_cross = cross(C - P, A - P)
+    float3 dL_dsub_cross = dL_dsub_len * sub_norm;
+    dL_dC += cross(dL_dsub_cross, A - hit_p);
+    dL_dA += cross(C - hit_p, dL_dsub_cross);
+  } else {
+    // sub_cross = cross(A - P, B - P)
+    float3 dL_dsub_cross = dL_dsub_len * sub_norm;
+    dL_dA += cross(dL_dsub_cross, B - hit_p);
+    dL_dB += cross(A - hit_p, dL_dsub_cross);
+  }
+
+  // Total area gradient (affects all barycentrics through denominator)
+  // edge_cross = cross(B - A, C - A)
+  // d(edge_cross)/dA = skew(C-B)  (since d(B-A)/dA = -I, d(C-A)/dA = -I)
+  // d(edge_cross)/dB = skew(-(C-A)) = skew(A-C)
+  // d(edge_cross)/dC = skew(B-A)
+  {
+    float3 dL_dtotal_cross = dL_dtotal_len * total_norm;
+    dL_dA += cross(dL_dtotal_cross, C - B);     // skew(C-B) applied
+    dL_dB += cross(dL_dtotal_cross, A - C);     // skew(A-C)
+    dL_dC += cross(dL_dtotal_cross, B - A);     // skew(B-A)
+  }
+
+  // --- Normal gradient (same as UTrice, still needed) ---
+  {
+    float3 n = edge_cross;
     float3 N = normalize(n);
     float dN_dn[9];
     dnormvdv(N, n, dN_dn);
-
     float3 dL_dn = vecmat3x3(dL_dnormal3D, dN_dn);
 
-    float dn_dp1[9];
-    float dn_dp2[9];
-    float dn_dp3[9];
+    float dn_dp1[9], dn_dp2[9], dn_dp3[9];
+    skew3x3(C - B, dn_dp1);
+    skew3x3(A - C, dn_dp2);
+    skew3x3(B - A, dn_dp3);
 
-    skew3x3(p3 - p2, dn_dp1); // -skew(p2-p3)
-    skew3x3(p1 - p3, dn_dp2);
-    skew3x3(p2 - p1, dn_dp3);
-
-    float3 dL_dp1 = vecmat3x3(dL_dn, dn_dp1);
-    float3 dL_dp2 = vecmat3x3(dL_dn, dn_dp2);
-    float3 dL_dp3 = vecmat3x3(dL_dn, dn_dp3);
-
-    addCoeffGrd(dL_dtriangle, prim_vert_offset + 0, dL_dp1);
-    addCoeffGrd(dL_dtriangle, prim_vert_offset + 1, dL_dp2);
-    addCoeffGrd(dL_dtriangle, prim_vert_offset + 2, dL_dp3);
+    dL_dA += vecmat3x3(dL_dn, dn_dp1);
+    dL_dB += vecmat3x3(dL_dn, dn_dp2);
+    dL_dC += vecmat3x3(dL_dn, dn_dp3);
   }
+
+  addCoeffGrd(dL_dtriangle, prim_vert_offset + 0, dL_dA);
+  addCoeffGrd(dL_dtriangle, prim_vert_offset + 1, dL_dB);
+  addCoeffGrd(dL_dtriangle, prim_vert_offset + 2, dL_dC);
 }
 
 __device__ __inline__ void traceChunkBwd(
@@ -262,20 +309,16 @@ __device__ __inline__ void traceChunkBwd(
       int prim_vert_offset = cumsum_for_triangle;
 
       float3 hit_p = ray_org + hit_t * ray_dir;
-      float Cx = 1.f; // response
+      float Cx = 1.f;
       float3 face_normal = {0};
-      float phi_final = 0.f; // phi/dist
-      float phi_x = 0.f;     // max phi
-      float distances[3] = {0.f};
-      computeWindowFunc(
-          prim_idx, prim_vert_offset, vertices, hit_p, sigmas, Cx, face_normal, phi_final, phi_x, distances);
+      float min_bary = 0.f;
+      float bary_coords[3] = {0.f};
+      computeWindowFuncBary(
+          prim_idx, prim_vert_offset, vertices, hit_p, sigmas,
+          Cx, face_normal, min_bary, bary_coords);
 
       const float opacity = opacities[prim_idx];
 
-      // Eq. (2) from 3D Gaussian splatting paper.
-      // Obtain alpha by multiplying with Gaussian opacity
-      // and its exponential falloff from mean.
-      // Avoid numerical instabilities (see paper appendix).
       float alpha = min(0.99f, opacity * Cx);
       if (alpha < 1.0f / 255.0f)
         continue;
@@ -298,47 +341,33 @@ __device__ __inline__ void traceChunkBwd(
       float dL_dalpha = 0.0f;
       float inv_1_alpha = 1.0f / (1.0f - alpha);
       for (int ch = 0; ch < 3; ch++) {
-        // C_pixel = C_prev+T*alpha*c + T(1-alpha)C_rem,
-        // where C_prev is accumated color contribution, C_rem is remaining color contributon
         const float dL_dchannel = dL_dpixel[ch];
         dL_dcolor[ch] = dL_dchannel * blending_weight;
         dL_dalpha += dL_dchannel * (T * c[ch] - (final_color[ch] - C[ch]) * inv_1_alpha);
       }
 
-      // w.r.t. depth: D_pixel = D_prev+T*alpha*D + T(1-alpha)D_rem,
       dL_dalpha += dL_ddepth * (T * hit_t - (final_depth - D) * inv_1_alpha);
 
       float3 Nf3 = {N[0], N[1], N[2]};
       dL_dalpha += sumf3(dL_dnormal2D * (T * face_normal - (final_normal - Nf3) * inv_1_alpha));
 
-      // Update gradients w.r.t. opacity of the Triangle
       atomicAdd(&(dL_dopacity[prim_idx]), dL_dalpha * Cx);
 
-      const float dL_dC = opacity * dL_dalpha;
-      if (phi_final > 0.0f) {
-        // Derivative with respect to sigma
-        float dL_dsigma_value = dL_dC * Cx * __logf(phi_final);
+      // NEW: sigma gradient using min_bary instead of phi_final
+      const float dL_dCx = opacity * dL_dalpha;
+      if (min_bary > 1e-8f) {
+        float dL_dsigma_value = dL_dCx * Cx * __logf(min_bary);
         atomicAdd(&dL_dsigma[prim_idx], dL_dsigma_value);
       }
 
-      // Gradient w.r.t phi_x
-      float dL_dphi_x = sigmas[prim_idx] / phi_x * dL_dC * Cx; // dL_dc*(sigma*Cx/phi_x)
-
+      // NEW: call barycentric backward (no dL_dphi_x needed anymore)
       float3 dL_dnormal = dL_dnormal2D * blending_weight;
-      computeWindowFuncBwd(
-          ray_org,
-          ray_dir,
-          prim_idx,
-          prim_vert_offset,
-          vertices,
-          hit_p,
-          dL_dphi_x,
-          phi_x,
-          distances,
-          dL_dnormal,
-          dL_dsigma,
-          (float3 *)dL_dtriangle,
-          pix_id);
+      computeWindowFuncBaryBwd(
+          ray_org, ray_dir, prim_idx, prim_vert_offset,
+          vertices, hit_p,
+          dL_dCx, Cx, min_bary, bary_coords, sigmas,
+          dL_dnormal, dL_dsigma,
+          (float3 *)dL_dtriangle, pix_id);
 
       if (shs != nullptr) {
         computeColorFromSHBwd(prim_idx, sh_degree, max_coeffs, ray_dir, shs, clamped, dL_dcolor, (float3 *)dL_dsh);
