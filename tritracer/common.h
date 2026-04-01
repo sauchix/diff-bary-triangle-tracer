@@ -100,7 +100,7 @@ static __device__ __inline__ void computeWindowFuncBary(
   min_bary = fmaxf(0.0f, min_bary); // clamp negatives
   
   float normalized_bary = fminf(1.0f, 3.0f * min_bary);
-  Cx = __powf(min_bary, sigmas[prim_idx]);
+  Cx = __powf(normalized_bary, sigmas[prim_idx]);
 }
 
 static __device__ __inline__ void computeWindowFunc(
