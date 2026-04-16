@@ -71,12 +71,12 @@ static __device__ __inline__ void computeWindowFuncBary(
 
   // Face normal (still needed for normal output)
   float3 edge_cross = cross(B - A, C - A);
-  face_normal = normalize(edge_cross);
   float twice_area = length(edge_cross);
 
   if (twice_area < 1e-12f) {
     Cx = 0.0f;
     min_bary = 0.0f;
+    face_normal = {0, 0, 0};
     bary_coords[0] = bary_coords[1] = bary_coords[2] = 0.0f;
     return;
   }
@@ -86,10 +86,11 @@ static __device__ __inline__ void computeWindowFuncBary(
   // u = Area(P,B,C) / Area(A,B,C)  — opposite vertex A
   // v = Area(A,P,C) / Area(A,B,C)  — opposite vertex B
   // w = Area(A,B,P) / Area(A,B,C)  — opposite vertex C
-  float3 n = edge_cross;
-  float denom = dot(n, n); // = twice_area²
-  float u = dot(cross(B - hit_p, C - hit_p), n) / denom;
-  float v = dot(cross(C - hit_p, A - hit_p), n) / denom;
+  float3 n_hat = edge_cross / twice_area;  // = normalize(edge_cross)
+  face_normal = n_hat;                      // reuse, same thing
+  
+  float u = dot(cross(B - hit_p, C - hit_p), n_hat) / twice_area;
+  float v = dot(cross(C - hit_p, A - hit_p), n_hat) / twice_area;
   float w = 1.0f - u - v;
 
   bary_coords[0] = u;

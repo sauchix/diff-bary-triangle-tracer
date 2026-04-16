@@ -138,9 +138,10 @@ __device__ __inline__ void computeWindowFuncBaryBwd(
 
   // n = cross(B-A, C-A), denom = dot(n, n)
   float3 n = cross(B - A, C - A);
-  float denom = dot(n, n);
-  if (denom < 1e-24f) return;
-  float inv_denom = 1.0f / denom;
+  float L = length(n);
+  if (L < 1e-12f) return;
+  float inv_L = 1.0f / L;
+  float3 n_hat = n * inv_L;
 
   // Numerators: s_j = dot(cross(ej1, ej2), n)
   // u = dot(cross(B-P, C-P), n) / denom
@@ -159,159 +160,75 @@ __device__ __inline__ void computeWindowFuncBaryBwd(
 
   if (min_idx == 0) {
     // u = dot(cross(B-P, C-P), n) / denom
-    // sub_cross = cross(B-P, C-P)
-    // s = dot(sub_cross, n)
     float3 sub_cross = cross(B - hit_p, C - hit_p);
-    float s = dot(sub_cross, n);
+    float s = dot(sub_cross, n_hat);
+    float3 adj_n = (sub_cross - 2.0f * s * n_hat) * inv_L * inv_L;
 
-    // d(s)/dB: s = dot(cross(B-P, C-P), n)
-    // d(cross(B-P, C-P))/dB = skew(-(C-P))
-    // d(s)/dB = (C-P) x n  (from cross product derivative in dot)
-    // But also n depends on B: n = cross(B-A, C-A)
-    // d(n)/dB = skew(-(C-A))
-    // d(s)/dB_via_n = sub_cross x (-(C-A))... no
-    // d(dot(f,g))/dx = dot(df/dx, g) + dot(f, dg/dx)
+    // sub-cross pathway (B and C affect sub_cross)
+    float3 ds_dB_sub = cross(C - hit_p, n_hat);
+    float3 ds_dC_sub = cross(n_hat, B - hit_p);
 
-    // d(sub_cross)/dB: sub_cross = cross(B-P, C-P)
-    // d/dB = -skew(C-P) => result is cross(v, C-P) for input v
-    // dot(d(sub_cross)/dB, n) = dot(cross(?, C-P), n) -- need adjoint form
-    // For f = dot(cross(a,b), c): df/da = cross(b, c)
-    // So d(s)/dB where a=B-P: ds/dB = cross(C-P, n)
-    float3 ds_dB = cross(C - hit_p, n);
+    dL_dB += dL_dmin_bary * ds_dB_sub * inv_L;
+    dL_dC += dL_dmin_bary * ds_dC_sub * inv_L;
 
-    // Also n depends on B: dn/dB = -skew(C-A) => for dot(sub_cross, dn/dB):
-    // dot(sub_cross, cross(v, C-A)) -- adjoint: cross(C-A, sub_cross)
-    // dn/dB acts on sub_cross: contribution = cross(C-A, sub_cross)... 
-    // Actually: d(dot(f,n))/dB_via_n = dot(f, dn/dB)
-    // dn/dB: n=cross(B-A,C-A), dn/dB_i affects via skew
-    // For f=sub_cross: dot(sub_cross, dn/dB) 
-    // Since n=cross(B-A, C-A), dn/dB = skew(-(C-A)) applied to identity
-    // dot(sub_cross, cross(dB, -(C-A))) = dot(cross(sub_cross, -(C-A)), dB)... 
-    // = -cross(sub_cross, C-A) dot dB
-    // Hmm let me use the identity: d/dB[dot(f, cross(B-A, g))] = cross(g, f)
-    // where g = C-A, f = sub_cross
-    float3 ds_dB_via_n = cross(C - A, sub_cross);
+    // n pathway via adj_n
+    dL_dA += dL_dmin_bary * cross(B - C, adj_n);
+    dL_dB += dL_dmin_bary * cross(C - A, adj_n);
+    dL_dC += dL_dmin_bary * (-cross(B - A, adj_n));
 
-    float3 total_ds_dB = ds_dB + ds_dB_via_n;
-
-    // d(s)/dC: sub_cross = cross(B-P, C-P)
-    // d(sub_cross)/dC: for cross(a, C-P), d/dC = skew(a) => cross(B-P, ?)
-    // dot(d(sub_cross)/dC, n): d(dot(cross(a,b),c))/db = cross(c, a)
-    float3 ds_dC = cross(n, B - hit_p);
-
-    // n also depends on C: n=cross(B-A, C-A)
-    // d/dC[dot(sub_cross, cross(B-A, C-A))] = cross(sub_cross, B-A)
-    // Wait: d/dC[dot(f, cross(g, C-A))] where g=B-A, f=sub_cross
-    // = cross(f, g) ... no
-    // = dot(f, cross(g, dC)) = dot(cross(g, f)^T, dC)... 
-    // Hmm: d/dC[dot(f, cross(g, C-A))] = -cross(g, f)
-    // Actually: cross(g, C-A), d/dC = skew(g), so dot(f, skew(g) dC) = -cross(g,f) . dC
-    float3 ds_dC_via_n = -cross(B - A, sub_cross);
-
-    float3 total_ds_dC = ds_dC + ds_dC_via_n;
-
-    // d(s)/dA: sub_cross doesn't depend on A, but n does
-    // n = cross(B-A, C-A), dn/dA = -skew(-(C-A)) + ... 
-    // dn/dA = skew(C-A) - skew(B-A)... no
-    // n = cross(B-A, C-A). Let e1=B-A, e2=C-A. de1/dA=-I, de2/dA=-I
-    // dn/dA = cross(-I, e2) + cross(e1, -I) = -skew(e2) - skew(e1)^T... 
-    // Easier: d/dA[dot(f, cross(B-A, C-A))]
-    // = dot(f, cross(-1, C-A)) + dot(f, cross(B-A, -1))
-    // = -dot(f, cross(I, C-A)) - dot(f, cross(B-A, I))
-    // = -cross(C-A, f) - cross(f, B-A)
-    // = -cross(C-A, f) + cross(B-A, f)
-    // = cross(B-A-(C-A), f) = cross(B-C, f)
-    float3 ds_dA = cross(B - C, sub_cross);
-
-    float3 total_ds_dA = ds_dA;
-
-    // d(denom)/dX: denom = dot(n, n) = |n|^2
-    // d(denom)/dA = 2*dot(n, dn/dA) => 2*cross(B-C, n) (same identity)
-    float3 ddenom_dA = 2.0f * cross(B - C, n);
-    float3 ddenom_dB = 2.0f * cross(C - A, n);
-    float3 ddenom_dC = 2.0f * (-cross(B - A, n));
-
-    // d(bary)/dX = ds/dX / denom - bary * ddenom/dX / denom
-    float bary_val = bary_coords[min_idx];
-    dL_dA += dL_dmin_bary * (total_ds_dA * inv_denom - bary_val * ddenom_dA * inv_denom);
-    dL_dB += dL_dmin_bary * (total_ds_dB * inv_denom - bary_val * ddenom_dB * inv_denom);
-    dL_dC += dL_dmin_bary * (total_ds_dC * inv_denom - bary_val * ddenom_dC * inv_denom);
 
   } else if (min_idx == 1) {
-    // v = dot(cross(C-P, A-P), n) / denom
+    // v = dot(cross(C-P, A-P), n_hat) / L
     float3 sub_cross = cross(C - hit_p, A - hit_p);
-    float s = dot(sub_cross, n);
+    float s = dot(sub_cross, n_hat);
+    float3 adj_n = (sub_cross - 2.0f * s * n_hat) * inv_L * inv_L;
 
-    // ds/dA: sub_cross depends on A (second arg), n depends on A
-    // d(dot(cross(a, A-P), n))/dA where a=C-P
-    // = cross(n, a) [from d(cross(a,b))/db dot c = cross(c,a)]
-    float3 ds_dA_sub = cross(n, C - hit_p);
-    // via n: d/dA[dot(f, cross(B-A, C-A))] = cross(B-C, f)
-    float3 ds_dA_n = cross(B - C, sub_cross);
-    float3 total_ds_dA = ds_dA_sub + ds_dA_n;
+    // Sub-cross pathway (C and A affect sub_cross)
+    float3 ds_dC_sub = cross(A - hit_p, n_hat);
+    float3 ds_dA_sub = cross(n_hat, C - hit_p);
 
-    // ds/dC: sub_cross depends on C (first arg), n depends on C
-    float3 ds_dC_sub = cross(A - hit_p, n);
-    float3 ds_dC_n = -cross(B - A, sub_cross);
-    float3 total_ds_dC = ds_dC_sub + ds_dC_n;
+    dL_dC += dL_dmin_bary * ds_dC_sub * inv_L;
+    dL_dA += dL_dmin_bary * ds_dA_sub * inv_L;
 
-    // ds/dB: sub_cross doesn't depend on B, only n does
-    float3 ds_dB = cross(C - A, sub_cross);
-    float3 total_ds_dB = ds_dB;
-
-    float3 ddenom_dA = 2.0f * cross(B - C, n);
-    float3 ddenom_dB = 2.0f * cross(C - A, n);
-    float3 ddenom_dC = 2.0f * (-cross(B - A, n));
-
-    float bary_val = bary_coords[min_idx];
-    dL_dA += dL_dmin_bary * (total_ds_dA * inv_denom - bary_val * ddenom_dA * inv_denom);
-    dL_dB += dL_dmin_bary * (total_ds_dB * inv_denom - bary_val * ddenom_dB * inv_denom);
-    dL_dC += dL_dmin_bary * (total_ds_dC * inv_denom - bary_val * ddenom_dC * inv_denom);
+    // n pathway via adj_n
+    dL_dA += dL_dmin_bary * cross(B - C, adj_n);
+    dL_dB += dL_dmin_bary * cross(C - A, adj_n);
+    dL_dC += dL_dmin_bary * (-cross(B - A, adj_n));
 
   } else {
     // w = 1 - u - v, so dw/dX = -du/dX - dv/dX
-    // Easier to compute du and dv gradients and negate
-
     float3 sub_cross_u = cross(B - hit_p, C - hit_p);
     float3 sub_cross_v = cross(C - hit_p, A - hit_p);
+    float s_u = dot(sub_cross_u, n_hat);
+    float s_v = dot(sub_cross_v, n_hat);
 
-    // du/dA, du/dB, du/dC (same as min_idx==0 case above)
-    float3 du_dA = cross(B - C, sub_cross_u);
-    float3 du_dB = cross(C - hit_p, n) + cross(C - A, sub_cross_u);
-    float3 du_dC = cross(n, B - hit_p) - cross(B - A, sub_cross_u);
+    float3 adj_n_u = (sub_cross_u - 2.0f * s_u * n_hat) * inv_L * inv_L;
+    float3 adj_n_v = (sub_cross_v - 2.0f * s_v * n_hat) * inv_L * inv_L;
+    float3 adj_n_total = -(adj_n_u + adj_n_v);
 
-    // dv/dA, dv/dB, dv/dC (same as min_idx==1 case above)
-    float3 dv_dA = cross(n, C - hit_p) + cross(B - C, sub_cross_v);
-    float3 dv_dB = cross(C - A, sub_cross_v);
-    float3 dv_dC = cross(A - hit_p, n) - cross(B - A, sub_cross_v);
+    // Sub-cross pathway for u (B and C)
+    float3 ds_u_dB_sub = cross(C - hit_p, n_hat);
+    float3 ds_u_dC_sub = cross(n_hat, B - hit_p);
 
-    float3 ddenom_dA = 2.0f * cross(B - C, n);
-    float3 ddenom_dB = 2.0f * cross(C - A, n);
-    float3 ddenom_dC = 2.0f * (-cross(B - A, n));
+    // Sub-cross pathway for v (C and A)
+    float3 ds_v_dC_sub = cross(A - hit_p, n_hat);
+    float3 ds_v_dA_sub = cross(n_hat, C - hit_p);
 
-    float u_val = bary_coords[0];
-    float v_val = bary_coords[1];
-    float w_val = bary_coords[2];
+    // Negate all sub-cross contributions (dw = -du - dv)
+    dL_dB += dL_dmin_bary * (-ds_u_dB_sub * inv_L);
+    dL_dC += dL_dmin_bary * (-(ds_u_dC_sub + ds_v_dC_sub) * inv_L);
+    dL_dA += dL_dmin_bary * (-ds_v_dA_sub * inv_L);
 
-    // dw/dX = -du/dX - dv/dX (for numerator part)
-    // But through quotient: w = 1 - s_u/denom - s_v/denom
-    // dw/dX = -(ds_u/dX + ds_v/dX)/denom + (u+v) * ddenom/dX / denom
-    //       = -(ds_u/dX + ds_v/dX)/denom + (1-w) * ddenom/dX / denom
-
-    float3 dw_dA = -(du_dA + dv_dA) * inv_denom + (1.0f - w_val) * ddenom_dA * inv_denom;
-    float3 dw_dB = -(du_dB + dv_dB) * inv_denom + (1.0f - w_val) * ddenom_dB * inv_denom;
-    float3 dw_dC = -(du_dC + dv_dC) * inv_denom + (1.0f - w_val) * ddenom_dC * inv_denom;
-
-    dL_dA += dL_dmin_bary * dw_dA;
-    dL_dB += dL_dmin_bary * dw_dB;
-    dL_dC += dL_dmin_bary * dw_dC;
+    // n pathway via adj_n_total
+    dL_dA += dL_dmin_bary * cross(B - C, adj_n_total);
+    dL_dB += dL_dmin_bary * cross(C - A, adj_n_total);
+    dL_dC += dL_dmin_bary * (-cross(B - A, adj_n_total));
   }
 
   // Normal gradient (unchanged)
   {
-    float3 N = normalize(n);
     float dN_dn[9];
-    dnormvdv(N, n, dN_dn);
+    dnormvdv(n_hat, n, dN_dn);
     float3 dL_dn = vecmat3x3(dL_dnormal3D, dN_dn);
 
     float dn_dp1[9], dn_dp2[9], dn_dp3[9];
