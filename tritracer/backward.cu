@@ -139,7 +139,7 @@ __device__ __inline__ void computeWindowFuncBaryBwd(
   // n = cross(B-A, C-A), denom = dot(n, n)
   float3 n = cross(B - A, C - A);
   float L = length(n);
-  if (L < 1e-12f) return;
+  if (L < 1e-4f) return;
   float inv_L = 1.0f / L;
   float3 n_hat = n * inv_L;
 

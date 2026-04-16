@@ -73,7 +73,7 @@ static __device__ __inline__ void computeWindowFuncBary(
   float3 edge_cross = cross(B - A, C - A);
   float twice_area = length(edge_cross);
 
-  if (twice_area < 1e-12f) {
+  if (twice_area < 1e-4f) {
     Cx = 0.0f;
     min_bary = 0.0f;
     face_normal = {0, 0, 0};
